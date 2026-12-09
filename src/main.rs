@@ -11,7 +11,7 @@ use cosmic::widget::pane_grid::Pane;
 use cosmic::widget::segmented_button::{InsertPosition, ReorderEvent};
 use cosmic::{
     Application, ApplicationExt, Element, action,
-    app::{Core, Settings, Task, context_drawer},
+    app::{Core, Settings, Task},
     cosmic_config::{self, ConfigSet, CosmicConfigEntry},
     cosmic_theme, executor,
     iced::{
@@ -24,7 +24,10 @@ use cosmic::{
         stream, window,
     },
     style,
-    widget::{self, DndDestination, PaneGrid, about::About, button, pane_grid, segmented_button},
+    widget::{
+        self, About, ContextDrawer, DndDestination, PaneGrid, about, button, context_drawer,
+        pane_grid, segmented_button,
+    },
 };
 use cosmic::{Apply, surface};
 use cosmic_files::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
@@ -526,7 +529,6 @@ pub struct App {
     show_advanced_font_settings: bool,
     shortcut_capture: Option<shortcuts::KeyBindAction>,
     shortcut_conflict: Option<ShortcutConflict>,
-    shortcut_conflict_overlay_restore: Option<bool>,
     shortcut_search_focus: Cell<bool>,
     shortcut_search_id: widget::Id,
     shortcut_search_regex: Option<regex::Regex>,
@@ -638,33 +640,18 @@ impl App {
         self.save_shortcuts_custom();
     }
 
-    fn set_context_overlay(&mut self, overlay: bool) {
-        if self.core.window.context_is_overlay != overlay {
-            self.core.window.context_is_overlay = overlay;
-            self.core.set_show_context(self.core.window.show_context);
-        }
-    }
-
     fn begin_shortcut_conflict(&mut self, conflict: ShortcutConflict) {
-        if self.shortcut_conflict.is_none() {
-            self.shortcut_conflict_overlay_restore = Some(self.core.window.context_is_overlay);
-            self.set_context_overlay(false);
-        }
         self.shortcut_conflict = Some(conflict);
     }
 
     fn clear_shortcut_conflict(&mut self) {
         self.shortcut_conflict = None;
-        if let Some(overlay) = self.shortcut_conflict_overlay_restore.take() {
-            self.set_context_overlay(overlay);
-        }
     }
 
     fn shortcut_page_toggle(&mut self) {
         self.shortcut_capture = None;
         self.clear_shortcut_conflict();
-        self.shortcut_search_focus
-            .set(self.core.window.show_context);
+        self.shortcut_search_focus.set(self.core.show_context());
         self.shortcut_search_regex = None;
         self.shortcut_search_value.clear();
     }
@@ -765,7 +752,7 @@ impl App {
     fn update_focus(&self) -> Task<Message> {
         if self.find {
             widget::text_input::focus(self.find_search_id.clone())
-        } else if self.core.window.show_context {
+        } else if self.core.show_context() {
             // Right now we only care about the KeyboardShortcuts context page, so we use a simple if.
             // In the future if we are to care about other conext pages, we could switch this to a match
             // statement instead to be cleaner.
@@ -1883,7 +1870,6 @@ impl Application for App {
             show_advanced_font_settings: false,
             shortcut_capture: None,
             shortcut_conflict: None,
-            shortcut_conflict_overlay_restore: None,
             shortcut_search_focus: Cell::new(true),
             shortcut_search_id: widget::Id::unique(),
             shortcut_search_regex: None,
@@ -1901,7 +1887,7 @@ impl Application for App {
 
     //TODO: currently the first escape unfocuses, and the second calls this function
     fn on_escape(&mut self) -> Task<Message> {
-        if self.core.window.show_context {
+        if self.core.show_context() {
             // Handle keyboard shortcut page escape
             if let ContextPage::KeyboardShortcuts = self.context_page {
                 // Cancel shortcut capture
@@ -1927,7 +1913,7 @@ impl Application for App {
     }
 
     fn on_context_drawer(&mut self) -> Task<Message> {
-        if self.core.window.show_context {
+        if self.core.show_context() {
             Task::none()
         } else {
             #[cfg(feature = "password_manager")]
@@ -2631,7 +2617,7 @@ impl Application for App {
                         let terminal = terminal.lock().unwrap();
                         terminal.paste(password.into_unsecure());
                         terminal.input_scroll(b"\n".as_slice());
-                        self.core.window.show_context = false;
+                        self.core.set_show_context(false);
                         self.password_mgr.clear();
                     }
                 }
@@ -2649,7 +2635,7 @@ impl Application for App {
                 });
             }
             Message::PasteValue(entity_opt, value) => {
-                if self.find || self.core.window.show_context {
+                if self.find || self.core.show_context() {
                     return Task::none();
                 }
                 if let Some(tab_model) = self.pane_model.active() {
@@ -3126,7 +3112,7 @@ impl Application for App {
             }
             Message::ToggleContextPage(context_page) => {
                 if self.context_page == context_page {
-                    self.core.window.show_context = !self.core.window.show_context;
+                    self.toggle_show_context();
                     self.pane_model.update_terminal_focus();
 
                     if let ContextPage::KeyboardShortcuts = context_page {
@@ -3135,7 +3121,7 @@ impl Application for App {
 
                     #[cfg(feature = "password_manager")]
                     if ContextPage::PasswordManager == context_page {
-                        if self.core.window.show_context {
+                        if self.core.show_context() {
                             self.password_mgr.pane = Some(self.pane_model.focused());
                             return self.password_mgr.refresh_password_list();
                         } else {
@@ -3145,7 +3131,7 @@ impl Application for App {
                     return self.update_focus();
                 } else {
                     self.context_page = context_page;
-                    self.core.window.show_context = true;
+                    self.set_show_context(true);
                     self.pane_model.unfocus_all_terminals();
                 }
 
@@ -3214,7 +3200,7 @@ impl Application for App {
                 }
             },
             Message::WindowFocused => {
-                if !self.core.window.show_context {
+                if !self.core.show_context() {
                     self.pane_model.update_terminal_focus();
                 }
                 return self.update_focus();
@@ -3254,44 +3240,39 @@ impl Application for App {
         Task::none()
     }
 
-    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        if !self.core.window.show_context {
-            return None;
-        }
-
-        Some(match self.context_page {
-            ContextPage::About => context_drawer::about(
-                &self.about,
-                |s| Message::LaunchUrl(s.to_string()),
+    fn context_drawer(&self) -> ContextDrawer<'_, Message> {
+        match self.context_page {
+            ContextPage::About => context_drawer(
+                about(&self.about, |s| Message::LaunchUrl(s.to_string())),
                 Message::ToggleContextPage(ContextPage::About),
             ),
-            ContextPage::ColorSchemes(color_scheme_kind) => context_drawer::context_drawer(
+            ContextPage::ColorSchemes(color_scheme_kind) => context_drawer(
                 self.color_schemes(color_scheme_kind),
                 Message::ToggleContextPage(ContextPage::ColorSchemes(color_scheme_kind)),
             )
             .title(fl!("color-schemes")),
-            ContextPage::KeyboardShortcuts => context_drawer::context_drawer(
+            ContextPage::KeyboardShortcuts => context_drawer(
                 self.keyboard_shortcuts(),
                 Message::ToggleContextPage(ContextPage::KeyboardShortcuts),
             )
             .title(fl!("keyboard-shortcuts")),
-            ContextPage::Profiles => context_drawer::context_drawer(
+            ContextPage::Profiles => context_drawer(
                 self.profiles(),
                 Message::ToggleContextPage(ContextPage::Profiles),
             )
             .title(fl!("profiles")),
-            ContextPage::Settings => context_drawer::context_drawer(
+            ContextPage::Settings => context_drawer(
                 self.settings(),
                 Message::ToggleContextPage(ContextPage::Settings),
             )
             .title(fl!("settings")),
             #[cfg(feature = "password_manager")]
-            ContextPage::PasswordManager => context_drawer::context_drawer(
+            ContextPage::PasswordManager => context_drawer(
                 self.password_mgr.context_page(self.core.system_theme()),
                 Message::ToggleContextPage(ContextPage::PasswordManager),
             )
             .title(fl!("passwords-title")),
-        })
+        }
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -3404,7 +3385,7 @@ impl Application for App {
             if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
                 let mut terminal_box = terminal_box(terminal, &self.key_binds)
                     .id(terminal_id)
-                    .disabled(self.core.window.show_context)
+                    .disabled(self.core.show_context())
                     .on_context_menu(move |menu_state| Message::TabContextMenu(pane, menu_state))
                     .on_middle_click(move || Message::MiddleClick(pane, Some(entity_middle_click)))
                     .on_open_hyperlink(Some(Box::new(Message::LaunchUrl)))
