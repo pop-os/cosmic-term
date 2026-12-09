@@ -39,8 +39,8 @@ settings = Налаштування
 appearance = Вигляд
 theme = Тема
 match-desktop = Підігнати під стільницю
-dark = Темна
-light = Світла
+dark = Темний
+light = Світлий
 syntax-dark = Темна колірна схема
 syntax-light = Світла колірна схема
 default-zoom-step = Зміна масштабу
@@ -84,7 +84,7 @@ new-window = Нове вікно
 profile = Профіль
 menu-profiles = Профілі...
 close-tab = Закрити вкладку
-quit = Завершити
+quit = Вийти
 
 ## Edit
 
