@@ -1,4 +1,4 @@
-settings = Configuracion
+settings = Paramètres
 appearance = Aparéncia
 theme = Tèma
 match-desktop = Assortir al burèu
@@ -26,3 +26,4 @@ find-next = Cercar seguent
 new-profile = Perfil noù
 profile = Perfil
 menu-profiles = Perfils...
+support = Assisténcia
