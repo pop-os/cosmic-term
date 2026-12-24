@@ -205,6 +205,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut settings = Settings::default();
     settings = settings.theme(config.app_theme.theme());
     settings = settings.size_limits(Limits::NONE.min_width(360.0).min_height(180.0));
+    settings = settings.exit_on_close(false);
 
     // Flags
     let flags = Flags {
@@ -335,7 +336,7 @@ impl Action {
             Self::TabActivate6 => Message::TabActivateJump(6),
             Self::TabActivate7 => Message::TabActivateJump(7),
             Self::TabActivate8 => Message::TabActivateJump(8),
-            Self::TabClose => Message::TabClose(entity_opt),
+            Self::TabClose => Message::TabCloseRequest(entity_opt),
             Self::TabNew => Message::TabNew,
             Self::TabNewNoProfile => Message::TabNewNoProfile,
             Self::TabNext => Message::TabNext,
@@ -403,6 +404,8 @@ pub enum Message {
     ShortcutCaptureStart(shortcuts::KeyBindAction),
     ShortcutConflictCancel,
     ShortcutConflictReplace,
+    CloseCancel,
+    CloseConfirm,
     ShortcutRemove(shortcuts::Binding, shortcuts::BindingSource),
     ShortcutReset(shortcuts::KeyBindAction),
     ShortcutSearch(String),
@@ -444,6 +447,7 @@ pub enum Message {
     TabActivate(segmented_button::Entity),
     TabActivateJump(usize),
     TabClose(Option<segmented_button::Entity>),
+    TabCloseRequest(Option<segmented_button::Entity>),
     TabContextAction(segmented_button::Entity, Action),
     TabContextMenu(pane_grid::Pane, Option<MenuState>),
     TabNew,
@@ -459,6 +463,7 @@ pub enum Message {
     UpdateDefaultProfile((bool, ProfileId)),
     UseBrightBold(bool),
     WindowClose,
+    WindowClosed(window::Id),
     WindowNew,
     WindowFocused,
     WindowUnfocused,
@@ -476,6 +481,12 @@ pub enum ContextPage {
     Settings,
     #[cfg(feature = "password_manager")]
     PasswordManager,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CloseConfirm {
+    Tab(Option<segmented_button::Entity>),
+    Window,
 }
 
 #[derive(Clone, Debug)]
@@ -529,6 +540,7 @@ pub struct App {
     show_advanced_font_settings: bool,
     shortcut_capture: Option<shortcuts::KeyBindAction>,
     shortcut_conflict: Option<ShortcutConflict>,
+    close_confirm: Option<CloseConfirm>,
     shortcut_search_focus: Cell<bool>,
     shortcut_search_id: widget::Id,
     shortcut_search_regex: Option<regex::Regex>,
@@ -646,6 +658,16 @@ impl App {
 
     fn clear_shortcut_conflict(&mut self) {
         self.shortcut_conflict = None;
+    }
+
+    fn has_running_job(&self) -> bool {
+        self.pane_model.panes.iter().any(|(_pane, tab_model)| {
+            tab_model.iter().any(|entity| {
+                tab_model
+                    .data::<Mutex<Terminal>>(entity)
+                    .is_some_and(|terminal| terminal.lock().unwrap().has_running_job())
+            })
+        })
     }
 
     fn shortcut_page_toggle(&mut self) {
@@ -1870,6 +1892,7 @@ impl Application for App {
             show_advanced_font_settings: false,
             shortcut_capture: None,
             shortcut_conflict: None,
+            close_confirm: None,
             shortcut_search_focus: Cell::new(true),
             shortcut_search_id: widget::Id::unique(),
             shortcut_search_regex: None,
@@ -1885,8 +1908,20 @@ impl Application for App {
         (app, command)
     }
 
+    fn on_app_exit(&mut self) -> Option<Message> {
+        Some(Message::WindowClose)
+    }
+
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        Some(Message::WindowClosed(id))
+    }
+
     //TODO: currently the first escape unfocuses, and the second calls this function
     fn on_escape(&mut self) -> Task<Message> {
+        if self.close_confirm.take().is_some() {
+            return Task::none();
+        }
+
         if self.core.show_context() {
             // Handle keyboard shortcut page escape
             if let ContextPage::KeyboardShortcuts = self.context_page {
@@ -2519,6 +2554,33 @@ impl Application for App {
                     self.apply_shortcut_binding(conflict.binding, conflict.new_action);
                 }
                 self.clear_shortcut_conflict();
+            }
+            Message::CloseCancel => {
+                self.close_confirm = None;
+            }
+            Message::CloseConfirm => match self.close_confirm.take() {
+                Some(CloseConfirm::Tab(entity_opt)) => {
+                    return self.update(Message::TabClose(entity_opt));
+                }
+                Some(CloseConfirm::Window) => {
+                    if let Some(window_id) = self.core.main_window_id() {
+                        return window::close(window_id);
+                    }
+                }
+                None => {}
+            },
+            Message::TabCloseRequest(entity_opt) => {
+                let running = self.pane_model.active().is_some_and(|tab_model| {
+                    let entity = entity_opt.unwrap_or_else(|| tab_model.active());
+                    tab_model
+                        .data::<Mutex<Terminal>>(entity)
+                        .is_some_and(|terminal| terminal.lock().unwrap().has_running_job())
+                });
+                if running {
+                    self.close_confirm = Some(CloseConfirm::Tab(entity_opt));
+                } else {
+                    return self.update(Message::TabClose(entity_opt));
+                }
             }
             Message::ShortcutRemove(binding, source) => {
                 match source {
@@ -3175,8 +3237,15 @@ impl Application for App {
                 config_set!(default_profile, default.then_some(profile_id));
             }
             Message::WindowClose => {
-                if let Some(window_id) = self.core.main_window_id() {
+                if self.has_running_job() {
+                    self.close_confirm = Some(CloseConfirm::Window);
+                } else if let Some(window_id) = self.core.main_window_id() {
                     return window::close(window_id);
+                }
+            }
+            Message::WindowClosed(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return cosmic::iced::exit();
                 }
             }
             Message::WindowNew => match env::current_exe() {
@@ -3276,6 +3345,25 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some(close_confirm) = self.close_confirm {
+            let close = match close_confirm {
+                CloseConfirm::Tab(_) => fl!("close-tab"),
+                CloseConfirm::Window => fl!("close-window"),
+            };
+            return Some(
+                widget::dialog()
+                    .title(fl!("close-running-title"))
+                    .body(fl!("close-running"))
+                    .primary_action(
+                        widget::button::destructive(close).on_press(Message::CloseConfirm),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::CloseCancel),
+                    )
+                    .into(),
+            );
+        }
+
         let conflict = self.shortcut_conflict.as_ref()?;
         let binding = shortcuts::binding_display(&conflict.binding);
         let existing = shortcuts::action_label(conflict.existing_action);
@@ -3356,7 +3444,7 @@ impl Application for App {
                             .button_height(32)
                             .button_spacing(space_xxs)
                             .on_activate(Message::TabActivate)
-                            .on_close(|entity| Message::TabClose(Some(entity))),
+                            .on_close(|entity| Message::TabCloseRequest(Some(entity))),
                     )
                     .class(style::Container::Custom(Box::new(|theme| {
                         let cosmic = theme.cosmic();
@@ -3550,6 +3638,7 @@ impl Application for App {
                 Event::Mouse(MouseEvent::ButtonReleased(MouseButton::Left)) => {
                     Some(Message::CopyPrimary(None))
                 }
+                Event::Window(window::Event::CloseRequested) => Some(Message::WindowClose),
                 _ => None,
             }),
             Subscription::run_with(TypeId::of::<TerminalEventSubscription>(), |_| {
