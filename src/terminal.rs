@@ -469,6 +469,24 @@ impl Terminal {
         }
     }
 
+    pub fn has_running_job(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.shell_pid
+                .and_then(|shell_pid| fs::read_to_string(format!("/proc/{shell_pid}/stat")).ok())
+                .and_then(|stat| {
+                    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+                    Some(fields.get(2)? != fields.get(5)?)
+                })
+                .unwrap_or(false)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub fn input_scroll<I: Into<Cow<'static, [u8]>>>(&self, input: I) {
         self.input_no_scroll(input);
         self.scroll(TerminalScroll::Bottom);
