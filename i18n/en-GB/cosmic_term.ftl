@@ -118,3 +118,5 @@ menu-keyboard-shortcuts = Keyboard shortcuts...
 window-header = Window header
 move-tab-left = Move tab left
 move-tab-right = Move tab right
+comment = Terminal emulator for the COSMIC desktop
+keywords = Command;Shell;Terminal;CLI;
